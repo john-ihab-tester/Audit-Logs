@@ -183,7 +183,7 @@ export function LoginPage({ onLogin }) {
               fontFamily: "monospace",
               letterSpacing: 0.5,
             }}>
-              {isProd ? "▸ eu.fsm.cloud.sap  [Mina account]" : "▸ eu.fsm.cloud.sap  [dev account]"}
+              {isProd ? "▸ eu.fsm.cloud.sap  [Production account]" : "▸ eu.fsm.cloud.sap  [dev account]"}
             </div>
           </div>
 

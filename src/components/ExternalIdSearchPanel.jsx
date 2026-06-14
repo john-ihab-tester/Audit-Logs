@@ -21,7 +21,7 @@ export function ExternalIdSearchPanel({ token, onResolved, loading, theme, clear
     const typeDef = SEARCH_TYPES.find((t) => t.key === selectedType);
 
     const handleFieldChange = (key, val) => {
-        if (selectedType === "ticket" && val) {
+        if ((selectedType === "ticket" || selectedType === "businessPartner") && val) {
             setFieldValues({ [key]: val });
         } else {
             setFieldValues((prev) => ({ ...prev, [key]: val }));
@@ -199,12 +199,6 @@ export function ExternalIdSearchPanel({ token, onResolved, loading, theme, clear
                 );
             })()}
 
-            {!typeDef.resolveObjectId && (
-                <div style={{ marginTop: 10, fontSize: 10, color: theme.text.muted, fontFamily: "monospace" }}>
-                    ℹ This type uses the provided ID/code directly as the audit log objectId.
-                    {typeDef.skipDates && <span style={{ color: theme.text.warn, marginLeft: 8 }}>⚡ No date filter — returns all history.</span>}
-                </div>
-            )}
         </div>
     );
 }

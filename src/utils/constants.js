@@ -350,8 +350,8 @@ export const SEARCH_TYPES = [
           Street: address.street || "—",
           City: address.city || "—",
           Country: address.country || "—",
-          Zip: address.zip || "—",
-          Code: address.code || "—",
+          latitude: address.location.latitude || "—",
+          longitude: address.location.longitude || "—",
         },
       };
     },
@@ -366,8 +366,59 @@ export const SEARCH_TYPES = [
         label: "ID",
         placeholder: "e.g. E9BC3C00E0C6498A9074C8CD6AF36A5C",
       },
+      {
+        key: "code",
+        label: "Code",
+        placeholder: "e.g. 3932010",
+      },
     ],
-    resolveObjectId: null,
     skipDates: true,
+    resolveObjectId: async (token, values) => {
+      const bpId = values.id && values.id.trim();
+      const bpCode = values.code && values.code.trim();
+      if (!bpId && !bpCode)
+        throw new Error("Please enter a Business Partner ID or Code.");
+      const { accountId, companyId, clientId } = loadSettings();
+
+      let bp;
+      if (bpId) {
+        // Direct lookup by ID
+        const url = `https://eu.fsm.cloud.sap/api/data/v4/BusinessPartner/${bpId}?dtos=BusinessPartner.25`;
+        const res = await fetch("/proxy-sc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token, url, accountId, companyId, clientId }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+        bp = json.data && json.data[0] && json.data[0].businessPartner;
+        if (!bp) throw new Error(`No Business Partner found for ID "${bpId}".`);
+      } else {
+        // Lookup by code
+        const url =
+          `https://eu.fsm.cloud.sap/api/data/v4/BusinessPartner?dtos=BusinessPartner.25` +
+          `&query=${encodeURIComponent(`code="${bpCode}"`)}`;
+        const res = await fetch("/proxy-sc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token, url, accountId, companyId, clientId }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+        bp = json.data && json.data[0] && json.data[0].businessPartner;
+        if (!bp) throw new Error(`No Business Partner found for code "${bpCode}".`);
+      }
+
+      return {
+        objectId: bp.id,
+        meta: {
+          "BP ID": bp.id,
+          "BP Code": bp.code || "—",
+          Name: bp.name || "—",
+          Type: bp.type || "—",
+          Status: bp.inactive ? "Inactive" : "Active",
+        },
+      };
+    },
   },
 ];

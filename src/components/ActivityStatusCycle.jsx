@@ -198,10 +198,10 @@ function ActivityStatusCycle({ data = [], theme, searchType = "activity" }) {
           <div style={{ fontSize: "13px", color: themeColors.textMuted, textTransform: "uppercase", letterSpacing: "1px", marginBottom: "6px", fontWeight: "700" }}>Current Stage</div>
           <div style={{ fontSize: "17px", fontWeight: "700", color: currentStage?.color || themeColors.textMuted }}>{currentStage?.label || "—"}</div>
         </div>
-        <div style={{ padding: "14px 16px", background: themeColors.bgPrimary, border: `1px solid ${themeColors.border}`, borderRadius: "8px" }}>
+        {/* <div style={{ padding: "14px 16px", background: themeColors.bgPrimary, border: `1px solid ${themeColors.border}`, borderRadius: "8px" }}>
           <div style={{ fontSize: "13px", color: themeColors.textMuted, textTransform: "uppercase", letterSpacing: "1px", marginBottom: "6px", fontWeight: "700" }}>Progress</div>
           <div style={{ fontSize: "17px", fontWeight: "700", color: themeColors.success }}>{Math.round(progress)}%</div>
-        </div>
+        </div> */}
       </div>
 
       {/* Journey Events Details */}

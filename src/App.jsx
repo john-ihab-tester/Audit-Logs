@@ -26,8 +26,52 @@ import {
 } from "./utils/helpers.js";
 import { PROXY_URL, API_BASE, PRIORITY_COLS } from "./utils/constants.js";
 
+// ─── Scroll to Top Button ──────────────────────────────────────────────────────
+function ScrollToTop({ theme }) {
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const onScroll = () => setVisible(window.scrollY > 300);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  if (!visible) return null;
+
+  return (
+    <button
+      onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+      title="Back to top"
+      style={{
+        position: "fixed",
+        bottom: 32,
+        right: 32,
+        zIndex: 999,
+        width: 44,
+        height: 44,
+        borderRadius: "50%",
+        background: theme.bg.scroll,
+        border: `1px solid ${theme.border}`,
+        color: theme.bg.secondary,
+        fontSize: 25,
+        cursor: "pointer",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        boxShadow: "0 4px 20px rgba(0,0,0,0.4)",
+        transition: "opacity 0.2s, transform 0.2s",
+        lineHeight: 1,
+      }}
+      onMouseEnter={e => { e.currentTarget.style.transform = "translateY(-3px)"; e.currentTarget.style.opacity = "0.85"; }}
+      onMouseLeave={e => { e.currentTarget.style.transform = "translateY(0)"; e.currentTarget.style.opacity = "1"; }}
+    >
+      ↑
+    </button>
+  );
+}
+
 export default function App() {
-  const { theme } = useTheme();
+  const { theme, themeName } = useTheme();
   const [page, setPage] = useState("logs");
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
@@ -91,6 +135,10 @@ export default function App() {
     setResolvedObjectId(objectId);
     setResolvedMeta(meta);
     setResolvedSearchType(searchType);
+    // If switching away from ticket search, kick out of lifecycle/status_cycle views
+    if (searchType !== "ticket") {
+      setViewMode(v => (v === "lifecycle" || v === "status_cycle") ? "table" : v);
+    }
     // If the resolver already fetched the audit data (UserSettings flow), inject it directly
     if (directData) {
       setData(directData.content || []);
@@ -110,7 +158,10 @@ export default function App() {
       doSearch(token, 1, objectId, undefined, undefined, "", "", undefined, undefined, true);
     } else if (searchType === "ticket") {
       const from = daysAgoLocal(180);
-      const to = nowLocal();
+      const toRaw = new Date();
+      toRaw.setHours(toRaw.getHours() + 3);
+      toRaw.setSeconds(0, 0);
+      const to = toRaw.toISOString().slice(0, 16);
       setApiFromDate(from);
       setApiToDate(to);
       doSearch(token, 1, objectId, undefined, undefined, from, to, undefined, undefined, true);
@@ -172,6 +223,8 @@ export default function App() {
     setError(null); setExpanded({});
     setUserSearched(false);
     setClearTrigger(t => t + 1);
+    // Leave lifecycle/status_cycle if active — they'll be locked out by disabled state
+    setViewMode(v => (v === "lifecycle" || v === "status_cycle") ? "table" : v);
   };
 
   const handlePageChange = (p) => doSearch(token, p);
@@ -214,6 +267,18 @@ export default function App() {
 
   const handleSort = (k) => { if (sortKey === k) setSortDir((d) => d === "asc" ? "desc" : "asc"); else { setSortKey(k); setSortDir("asc"); } };
   const toggleExpand = (i) => setExpanded((e) => ({ ...e, [i]: !e[i] }));
+
+  const expandAll = useCallback(() => {
+    const next = {};
+    pagedFiltered.forEach((_, i) => { const gi = (currentPageNum - 1) * pageSize + i; next[gi] = true; });
+    setExpanded(prev => ({ ...prev, ...next }));
+  }, [pagedFiltered, currentPageNum, pageSize]);
+
+  const collapseAll = useCallback(() => {
+    const next = {};
+    pagedFiltered.forEach((_, i) => { const gi = (currentPageNum - 1) * pageSize + i; next[gi] = false; });
+    setExpanded(prev => ({ ...prev, ...next }));
+  }, [pagedFiltered, currentPageNum, pageSize]);
 
   const mkPageBtns = (cur, total) => {
     const btns = []; const w = 2;
@@ -412,13 +477,13 @@ export default function App() {
                   {[
                     { key: "table",        label: "Table",        icon: "⊞", disabled: false },
                     { key: "timeline",     label: "Timeline",     icon: "⟳", disabled: false },
-                    { key: "lifecycle",    label: "Life Cycle",   icon: "◈", disabled: !resolvedObjectId },
-                    { key: "status_cycle", label: "Status Cycle", icon: "◉", disabled: !resolvedObjectId },
+                    { key: "lifecycle",    label: "Life Cycle",   icon: "◈", disabled: resolvedSearchType !== "ticket" },
+                    { key: "status_cycle", label: "Status Cycle", icon: "◉", disabled: resolvedSearchType !== "ticket" },
                   ].map(v => (
                     <button
                       key={v.key}
                       onClick={() => !v.disabled && setViewMode(v.key)}
-                      title={v.disabled ? "Search for a specific activity or service call first" : undefined}
+                      title={v.disabled ? "Only available when searching by Ticket / Service Call" : undefined}
                       style={{
                         border: `1px solid ${viewMode === v.key ? theme.text.tertiary : theme.border}`,
                         background: viewMode === v.key ? `${theme.text.tertiary}15` : "transparent",
@@ -512,6 +577,23 @@ export default function App() {
                         </div>
                       ) : (
                         <>
+                          {/* Expand / Collapse All toolbar */}
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 16px", borderBottom: `1px solid ${theme.border}`, background: theme.bg.secondary }}>
+                            <button
+                              onClick={expandAll}
+                              style={{ ...s.btn(), padding: "5px 14px", fontSize: 12, display: "flex", alignItems: "center", gap: 5 }}
+                              title="Expand all rows on this page"
+                            >
+                              ▼ Expand All
+                            </button>
+                            <button
+                              onClick={collapseAll}
+                              style={{ ...s.btn(), padding: "5px 14px", fontSize: 12, display: "flex", alignItems: "center", gap: 5 }}
+                              title="Collapse all rows on this page"
+                            >
+                              ▲ Collapse All
+                            </button>
+                          </div>
                           <div style={{ overflowX: "auto" }}>
                             <table style={s.table}>
                               <thead>
@@ -604,6 +686,7 @@ export default function App() {
           </div>
         )}
       </div>
+      <ScrollToTop theme={theme} />
     </div>
   );
 }

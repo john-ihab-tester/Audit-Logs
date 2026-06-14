@@ -35,9 +35,9 @@ function toUUID(raw) {
 // Fields that are noise and should never surface in the lifecycle view
 const IGNORED_FIELDS = new Set([
   "tracing", "udfMetaGroups", "lastChangedByClientId",
-  "udfValues", "lastChangedBy", "location", "decisionStatus",
+  "udfValues", "decisionStatus",
   "decisionMaker", "batchRequestId", "lastChangedByClientVersion",
-  "externalId", "startDateTime", "endDateTime"
+  "externalId", "startDateTime", "endDateTime", "subject", "dueDateTime"
 ]);
 
 // ─── Field extractors ─────────────────────────────────────────────────────────
@@ -108,14 +108,21 @@ async function fetchOrgLevelName(id, token, settings) {
 }
 
 // Person: rawId is the 32-char uppercase hex WITHOUT dashes
+const ORG_LEVEL_UDF_META = "49516FDC656946EE84F7D5B3E35B8FD6";
+
 async function fetchPersonInfo(rawId, token, settings) {
   const url  = `https://eu.fsm.cloud.sap/api/data/v4/UnifiedPerson?dtos=UnifiedPerson.13&query=id="${rawId}"`;
   const json = await proxyGet(token, url, settings);
   const p    = json?.data?.[0]?.unifiedPerson;
   if (!p) return null;
+  // Extract org level from udfValues where meta matches the known ID
+  const orgLevelUdf = Array.isArray(p.udfValues)
+    ? p.udfValues.find(u => u.meta?.toUpperCase() === ORG_LEVEL_UDF_META)
+    : null;
   return {
-    name: [p.firstName, p.lastName].filter(Boolean).join(" ") || null,
-    code: p.code || null,
+    name:     [p.firstName, p.lastName].filter(Boolean).join(" ") || null,
+    code:     p.code || null,
+    orgLevel: orgLevelUdf?.value?.trim() || null,
   };
 }
 
@@ -148,10 +155,15 @@ async function fetchAddressStreet(addressId, token, settings) {
   const url = `https://eu.fsm.cloud.sap/api/data/v4/Address?dtos=Address.22&query=id="${addressId}"`;
   try {
     const json = await proxyGet(token, url, settings);
-    return json?.data?.[0]?.address?.street || null;
+    const addr = json?.data?.[0]?.address;
+    return {
+      street: addr?.street || null,
+      lat: addr?.location?.latitude ?? addr?.latitude ?? null,
+      lng: addr?.location?.longitude ?? addr?.longitude ?? null,
+    };
   } catch (e) {
     console.warn("[LifeCycle] fetchAddressStreet error", e);
-    return null;
+    return { street: null, lat: null, lng: null };
   }
 }
 
@@ -181,10 +193,10 @@ function useEnrichCache(token, settings) {
     if (!id || !token) return;
     if (personCache[id] || personInFlight.current.has(id)) return;
     personInFlight.current.add(id);
-    setPersonCache(c => ({ ...c, [id]: { loading: true, name: null, code: null } }));
+    setPersonCache(c => ({ ...c, [id]: { loading: true, name: null, code: null, orgLevel: null } }));
     fetchPersonInfo(id, token, settings)
-      .then(info  => setPersonCache(c => ({ ...c, [id]: { loading: false, name: info?.name || null, code: info?.code || null } })))
-      .catch(()   => setPersonCache(c => ({ ...c, [id]: { loading: false, name: null, code: null } })))
+      .then(info  => setPersonCache(c => ({ ...c, [id]: { loading: false, name: info?.name || null, code: info?.code || null, orgLevel: info?.orgLevel || null } })))
+      .catch(()   => setPersonCache(c => ({ ...c, [id]: { loading: false, name: null, code: null, orgLevel: null } })))
       .finally(() => personInFlight.current.delete(id));
   }, [token, settings, personCache]);
 
@@ -210,8 +222,8 @@ function useEnrichCache(token, settings) {
     addressInFlight.current.add(id);
     setAddressCache(c => ({ ...c, [id]: { loading: true, street: null } }));
     fetchAddressStreet(id, token, settings)
-      .then(street => setAddressCache(c => ({ ...c, [id]: { loading: false, street } })))
-      .catch(()    => setAddressCache(c => ({ ...c, [id]: { loading: false, street: null } })))
+      .then(info => setAddressCache(c => ({ ...c, [id]: { loading: false, street: info?.street || null, lat: info?.lat ?? null, lng: info?.lng ?? null } })))
+      .catch(()  => setAddressCache(c => ({ ...c, [id]: { loading: false, street: null, lat: null, lng: null } })))
       .finally(()  => addressInFlight.current.delete(id));
   }, [token, settings, addressCache]);
 
@@ -292,10 +304,18 @@ function classifyRow(row, enrich) {
   if (addressFieldVal) {
     const newAddrId = String(addressFieldVal).trim();
     const oldAddrId = prevAddressVal ? String(prevAddressVal).trim() : null;
+    // Parse location lat/lng from the audit row fields directly
+    const locationRaw = fieldVal(row, "location");
+    const prevLocationRaw = prevVal(row, "location");
+    let locationCoords = null, prevLocationCoords = null;
+    try { if (locationRaw) locationCoords = typeof locationRaw === "object" ? locationRaw : JSON.parse(locationRaw); } catch {}
+    try { if (prevLocationRaw) prevLocationCoords = typeof prevLocationRaw === "object" ? prevLocationRaw : JSON.parse(prevLocationRaw); } catch {}
     events.push({
       type: "address", label: "Address", icon: "📍", accent: "#f472b6",
       addressId:    newAddrId,
       prevAddressId: oldAddrId,
+      locationCoords,
+      prevLocationCoords,
       summary: `Address changed${oldAddrId ? ` from ${oldAddrId}` : ""} → ${newAddrId}`,
       details: { "New Address ID": newAddrId, "Old Address ID": oldAddrId || "—", "Object": obj || "—", "By User": userDisplay },
     });
@@ -348,22 +368,24 @@ function classifyRow(row, enrich) {
   // ── Execution Stage ──
   const execStage = fieldVal(row, "executionStage");
   const prevExecStage = prevVal(row, "executionStage");
-  if (execStage != null) {
-    const es = String(execStage).toLowerCase().replace(/[\s_]/g, "");
+  if (execStage != null || (prevExecStage != null && hasField(row, "executionStage"))) {
+    const displayStage = execStage != null ? String(execStage) : null;
+    const es = (displayStage || prevExecStage || "").toLowerCase().replace(/[\s_]/g, "");
     let icon = "▶", accent = "#e879f9";
     if (es.includes("complet") || es.includes("done") || es.includes("finish")) { icon = "✓"; accent = "#4ade80"; }
     else if (es.includes("cancel") || es.includes("abort"))                     { icon = "✕"; accent = "#f87171"; }
     else if (es.includes("start") || es.includes("begin") || es.includes("open")) { icon = "▶"; accent = "#38bdf8"; }
     else if (es.includes("pause") || es.includes("hold") || es.includes("wait")) { icon = "⏸"; accent = "#fbbf24"; }
+    const stageLabel = prevExecStage != null
+      ? `${prevExecStage} → ${displayStage ?? "—"}`
+      : `Stage: ${displayStage ?? "—"}`;
     events.push({
       type: "executionStage", icon, accent,
-      label: prevExecStage != null
-        ? `${prevExecStage} → ${execStage}`
-        : `Stage: ${execStage}`,
+      label: stageLabel,
       prevExecStage: prevExecStage != null ? String(prevExecStage) : null,
-      newExecStage:  String(execStage),
-      summary: prevExecStage != null ? `${prevExecStage} → ${execStage}` : `Execution Stage: ${execStage}`,
-      details: { "Execution Stage": String(execStage), "Previous Stage": prevExecStage != null ? String(prevExecStage) : "—", "Object": obj || "—", "By User": userDisplay },
+      newExecStage:  displayStage,
+      summary: stageLabel,
+      details: { "Execution Stage": displayStage ?? "—", "Previous Stage": prevExecStage != null ? String(prevExecStage) : "—", "Object": obj || "—", "By User": userDisplay },
     });
   }
 
@@ -408,13 +430,14 @@ function buildTimeline(data, enrich) {
       lastStatusVal[obj] = ev.newStatus;
     }
 
-    if (ev.newExecStage != null) {
+    if (ev.type === "executionStage") {
       if (ev.prevExecStage == null && lastExecVal[obj] != null) {
         ev.prevExecStage = lastExecVal[obj];
-        ev.label   = `${ev.prevExecStage} → ${ev.newExecStage}`;
+        const newDisplay = ev.newExecStage ?? "—";
+        ev.label   = `${ev.prevExecStage} → ${newDisplay}`;
         ev.summary = ev.label;
       }
-      lastExecVal[obj] = ev.newExecStage;
+      if (ev.newExecStage != null) lastExecVal[obj] = ev.newExecStage;
     }
   }
 
@@ -445,15 +468,32 @@ function PersonLabel({ id, getPerson, fetchPerson, accent, theme }) {
   useEffect(() => { if (id) fetchPerson(id); }, [id]);
   if (!id) return <span style={{ fontFamily: "monospace", fontSize: 14, color: theme.text.muted }}>—</span>;
   const entry = getPerson(id);
-  const sep = <span style={{ color: theme.text.muted, margin: "0 5px" }}>|</span>;
+  const sep = <span style={{ color: theme.text.muted, margin: "0 5px" }}>·</span>;
   return (
-    <span style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", fontFamily: "monospace" }}>
+    <span style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", fontFamily: "monospace", gap: 2 }}>
       {entry?.loading
         ? <span style={{ fontSize: 13, color: theme.text.muted, fontStyle: "italic" }}>loading…</span>
         : <>
             <span style={{ fontSize: 13, color: theme.text.muted }}>{id}</span>
             {entry?.name && <>{sep}<span style={{ fontSize: 14, fontWeight: 600, color: accent }}>{entry.name}</span></>}
             {entry?.code && <>{sep}<span style={{ fontSize: 13, color: accent }}>{entry.code}</span></>}
+            {entry?.orgLevel && (
+              <>
+                {sep}
+                <span style={{
+                  fontSize: 12,
+                  color: theme.text.muted,
+                  background: `${accent}18`,
+                  border: `1px solid ${accent}44`,
+                  borderRadius: 4,
+                  padding: "1px 7px",
+                  fontWeight: 500,
+                  letterSpacing: 0.3,
+                }}>
+                  🏢 {entry.orgLevel}
+                </span>
+              </>
+            )}
           </>
       }
     </span>
@@ -480,17 +520,31 @@ function UserLabel({ userId, getUser, fetchUser, theme, accent }) {
 }
 
 // ─── Address label — fetches street from API ──────────────────────────────────
-function AddressLabel({ id, getAddress, fetchAddress, accent, theme, muted = false }) {
+function AddressLabel({ id, getAddress, fetchAddress, accent, theme, muted = false, coords = null }) {
   useEffect(() => { if (id) fetchAddress(id); }, [id]);
   if (!id) return <span style={{ fontFamily: "monospace", fontSize: 14, color: theme.text.muted }}>—</span>;
   const entry = getAddress(id);
   const color = muted ? theme.text.muted : accent;
+  const lat = coords?.latitude ?? entry?.lat ?? null;
+  const lng = coords?.longitude ?? entry?.lng ?? null;
   return (
     <span style={{ display: "inline-flex", flexDirection: "column", gap: 2, fontFamily: "monospace" }}>
       <span style={{ fontSize: 12, color: theme.text.muted }}>{id}</span>
       {entry?.loading && <span style={{ fontSize: 13, color: theme.text.muted, fontStyle: "italic" }}>loading…</span>}
       {entry?.street && (
         <span style={{ fontSize: 14, fontWeight: 600, color, direction: "rtl", unicodeBidi: "bidi-override" }}>{entry.street}</span>
+      )}
+      {(lat != null && lng != null) && (
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 2 }}>
+          <span style={{ fontSize: 12, color: muted ? theme.text.muted : accent, opacity: 0.8 }}>📍</span>
+          <a
+            href={`https://www.google.com/maps?q=${lat},${lng}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={e => e.stopPropagation()}
+            style={{ fontSize: 12, color: muted ? theme.text.muted : accent, textDecoration: "none", borderBottom: `1px dotted ${muted ? theme.text.muted : accent}` }}
+          >{lat}, {lng}</a>
+        </span>
       )}
     </span>
   );
@@ -589,7 +643,7 @@ function EventDetail({ event, onClose, theme, enrich }) {
           )}
 
           {/* Execution Stage transition block */}
-          {event.newExecStage != null && (
+          {event.type === "executionStage" && (
             <div style={{ background: theme.bg.tertiary, borderRadius: 10, padding: "12px 14px", border: `1px solid ${accent}33` }}>
               <div style={{ fontSize: 12, color: theme.text.muted, textTransform: "uppercase", letterSpacing: 1.2, marginBottom: 10 }}>Execution Stage</div>
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -617,7 +671,7 @@ function EventDetail({ event, onClose, theme, enrich }) {
                     fontSize: 15, padding: "4px 14px", borderRadius: 20,
                     background: `${accent}20`, color: accent,
                     border: `1px solid ${accent}66`, fontFamily: "monospace", fontWeight: 700,
-                  }}>{event.newExecStage}</span>
+                  }}>{event.newExecStage ?? "—"}</span>
                 </div>
               </div>
               <div style={{ marginTop: 10, fontSize: 12, color: theme.text.muted, fontFamily: "monospace" }}>
@@ -644,7 +698,7 @@ function EventDetail({ event, onClose, theme, enrich }) {
                     <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                       <span style={{ fontSize: 11, color: theme.text.muted, textTransform: "uppercase", letterSpacing: 1 }}>From</span>
                       <div style={{ background: theme.bg.secondary, border: `1px solid ${theme.border}`, borderRadius: 8, padding: "8px 10px", opacity: 0.8 }}>
-                        <AddressLabel id={event.prevAddressId} getAddress={enrich.getAddress} fetchAddress={enrich.fetchAddress} accent={accent} theme={theme} muted />
+                        <AddressLabel id={event.prevAddressId} getAddress={enrich.getAddress} fetchAddress={enrich.fetchAddress} accent={accent} theme={theme} muted coords={event.prevLocationCoords} />
                       </div>
                     </div>
                     <span style={{ fontSize: 21, color: accent, marginTop: 22 }}>→</span>
@@ -653,7 +707,7 @@ function EventDetail({ event, onClose, theme, enrich }) {
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <span style={{ fontSize: 11, color: accent, textTransform: "uppercase", letterSpacing: 1 }}>To</span>
                   <div style={{ background: `${accent}14`, border: `1px solid ${accent}55`, borderRadius: 8, padding: "8px 10px" }}>
-                    <AddressLabel id={addressId} getAddress={enrich.getAddress} fetchAddress={enrich.fetchAddress} accent={accent} theme={theme} />
+                    <AddressLabel id={addressId} getAddress={enrich.getAddress} fetchAddress={enrich.fetchAddress} accent={accent} theme={theme} coords={event.locationCoords} />
                   </div>
                 </div>
               </div>
@@ -715,7 +769,12 @@ function EventDetail({ event, onClose, theme, enrich }) {
                 All Changed Fields ({allFields.filter(f => !IGNORED_FIELDS.has(f.name)).length})
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {allFields.filter(f => !IGNORED_FIELDS.has(f.name)).map((f, i) => (
+                {allFields.filter(f => !IGNORED_FIELDS.has(f.name)).map((f, i) => {
+                  const isPersonField = f.name === "lastChangedBy";
+                  const personId = isPersonField && f.value != null ? String(f.value).replace(/-/g, "").toUpperCase() : null;
+                  if (isPersonField && personId) enrich.fetchPerson(personId);
+                  const personEntry = isPersonField && personId ? enrich.getPerson(personId) : null;
+                  return (
                   <div key={i} style={{
                     background: theme.bg.tertiary, borderRadius: 8,
                     padding: "7px 12px", border: `1px solid ${theme.border}`,
@@ -732,11 +791,24 @@ function EventDetail({ event, onClose, theme, enrich }) {
                         <span style={{ fontSize: 13, color: theme.text.muted }}>→</span>
                       </>
                     )}
-                    <span style={{ fontSize: 13, color: theme.text.primary, maxWidth: 150, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {f.value != null ? String(f.value) : "—"}
-                    </span>
+                    {isPersonField && personId ? (
+                      <span style={{ fontSize: 13, color: theme.text.primary, fontFamily: "monospace", display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ opacity: 0.6, maxWidth: 150, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.value != null ? String(f.value) : "—"}</span>
+                        {personEntry?.loading && (
+                          <span style={{ fontSize: 12, color: theme.text.muted, fontStyle: "italic" }}>resolving…</span>
+                        )}
+                        {personEntry?.name && (
+                          <span style={{ fontSize: 14, fontWeight: 700, color: accent }}>{personEntry.name}</span>
+                        )}
+                      </span>
+                    ) : (
+                      <span style={{ fontSize: 13, color: theme.text.primary, maxWidth: 150, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {f.value != null ? String(f.value) : "—"}
+                      </span>
+                    )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -795,7 +867,15 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
     if (event.row?.userId) enrich.fetchUser(event.row.userId);
     if (event.type === "address" && event.addressId) enrich.fetchAddress(event.addressId);
     if (event.type === "address" && event.prevAddressId) enrich.fetchAddress(event.prevAddressId);
-  }, [event.orgLevelId, event.responsibleIds, event.row?.userId, event.addressId, event.prevAddressId]); // eslint-disable-line
+    if (event.changedFieldObjs) {
+      event.changedFieldObjs.forEach(f => {
+        if (f.name === "lastChangedBy") {
+          if (f.value != null) enrich.fetchPerson(String(f.value).replace(/-/g, "").toUpperCase());
+          if (f.oldValue != null) enrich.fetchPerson(String(f.oldValue).replace(/-/g, "").toUpperCase());
+        }
+      });
+    }
+  }, [event.orgLevelId, event.responsibleIds, event.row?.userId, event.addressId, event.prevAddressId, event.changedFieldObjs]); // eslint-disable-line
 
   // Inline enriched summary for org / person / address
   const renderInlineSummary = () => {
@@ -816,6 +896,7 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
                 <span style={{ fontSize: 12, color: theme.text.muted, fontFamily: "monospace" }}>{event.prevAddressId}</span>
                 {oldEntry?.loading && <span style={{ fontSize: 12, color: theme.text.muted, fontStyle: "italic", marginLeft: 6 }}>resolving…</span>}
                 {oldEntry?.street && <div style={streetStyle(theme.text.muted)}>{oldEntry.street}</div>}
+                {(() => { const lat = event.prevLocationCoords?.latitude ?? oldEntry?.lat; const lng = event.prevLocationCoords?.longitude ?? oldEntry?.lng; return (lat != null && lng != null) ? <a href={`https://www.google.com/maps?q=${lat},${lng}`} target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()} style={{ fontSize: 12, color: theme.text.muted, display: "block", marginTop: 2, textDecoration: "none", width: "fit-content", borderBottom: `1px dotted ${theme.text.muted}` }}>📍 {lat}, {lng}</a> : null; })()}
               </div>
             </div>
           )}
@@ -830,6 +911,7 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
               <span style={{ fontSize: 12, color: event.accent, fontFamily: "monospace" }}>{event.addressId}</span>
               {newEntry?.loading && <span style={{ fontSize: 12, color: theme.text.muted, fontStyle: "italic", marginLeft: 6 }}>resolving…</span>}
               {newEntry?.street && <div style={streetStyle(event.accent)}>{newEntry.street}</div>}
+              {(() => { const lat = event.locationCoords?.latitude ?? newEntry?.lat; const lng = event.locationCoords?.longitude ?? newEntry?.lng; return (lat != null && lng != null) ? <a href={`https://www.google.com/maps?q=${lat},${lng}`} target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()} style={{ fontSize: 12, color: event.accent, display: "block", marginTop: 2, textDecoration: "none", width: "fit-content", borderBottom: `1px dotted ${event.accent}` }}>📍 {lat}, {lng}</a> : null; })()}
             </div>
           </div>
         </div>
@@ -857,15 +939,26 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
           {event.responsibleIds.map(id => {
             const entry = enrich.getPerson(id);
             if (!entry) { enrich.fetchPerson(id); }
-            const sep = <span style={{ color: theme.text.muted, margin: "0 5px" }}>|</span>;
+            const sep = <span style={{ color: theme.text.muted, margin: "0 5px" }}>·</span>;
             return (
-              <div key={id} style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", fontFamily: "monospace" }}>
+              <div key={id} style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", fontFamily: "monospace", gap: 2 }}>
                 {entry?.loading
                   ? <span style={{ fontSize: 13, color: theme.text.muted, fontStyle: "italic" }}>Resolving person…</span>
                   : <>
                       <span style={{ fontSize: 13, color: theme.text.muted }}>{id}</span>
                       {entry?.name && <>{sep}<span style={{ fontSize: 14, fontWeight: 600, color: event.accent }}>{entry.name}</span></>}
                       {entry?.code && <>{sep}<span style={{ fontSize: 13, color: event.accent }}>{entry.code}</span></>}
+                      {entry?.orgLevel && (
+                        <>{sep}<span style={{
+                          fontSize: 12,
+                          color: theme.text.muted,
+                          background: `${event.accent}18`,
+                          border: `1px solid ${event.accent}44`,
+                          borderRadius: 4,
+                          padding: "1px 7px",
+                          fontWeight: 500,
+                        }}>🏢 {entry.orgLevel}</span></>
+                      )}
                     </>
                 }
               </div>
@@ -875,7 +968,7 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
       );
     }
     // Execution stage transition: render old → new as pills + time
-    if (event.newExecStage != null) {
+    if (event.type === "executionStage") {
       return (
         <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 4 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -894,7 +987,7 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
               fontSize: 13, padding: "2px 8px", borderRadius: 10,
               background: `${event.accent}18`, color: event.accent,
               border: `1px solid ${event.accent}55`, fontFamily: "monospace", fontWeight: 700,
-            }}>{event.newExecStage}</span>
+            }}>{event.newExecStage ?? "—"}</span>
           </div>
           <div style={{ fontSize: 12, color: theme.text.muted, fontFamily: "monospace" }}>
             🕐 {fmtDate(event.row?.occurredOn)}
@@ -975,11 +1068,11 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
           onMouseLeave={e => { e.currentTarget.style.borderColor = theme.border;        e.currentTarget.style.background = theme.bg.secondary; }}
         >
           {/* ── Unified transition card for status / executionStage ── */}
-          {(event.newStatus || event.newExecStage != null || event.type === "update") ? (() => {
-            const isStage  = event.newExecStage != null;
+          {(event.type !== "responsible" && event.type !== "assigned" && (event.newStatus || event.type === "executionStage" || event.type === "update")) ? (() => {
+            const isStage  = event.type === "executionStage";
             const isUpdate = event.type === "update";
             const oldVal   = isStage ? event.prevExecStage  : event.prevStatus;
-            const newVal   = isStage ? event.newExecStage   : event.newStatus;
+            const newVal   = isStage ? (event.newExecStage ?? "—") : event.newStatus;
             const typeLabel = isStage ? "Execution Stage" : isUpdate ? "Updated" : "Status";
             return (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1000,6 +1093,13 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
                     {event.changedFieldObjs.map((f, i) => {
                       const fOld = f.oldValue != null ? String(f.oldValue) : null;
                       const fNew = f.value    != null ? String(f.value)    : "—";
+                      const isPersonField = f.name === "lastChangedBy";
+                      const newPersonId = isPersonField && f.value != null ? String(f.value).replace(/-/g, "").toUpperCase() : null;
+                      const oldPersonId = isPersonField && f.oldValue != null ? String(f.oldValue).replace(/-/g, "").toUpperCase() : null;
+                      if (newPersonId) enrich.fetchPerson(newPersonId);
+                      if (oldPersonId) enrich.fetchPerson(oldPersonId);
+                      const newPersonEntry = newPersonId ? enrich.getPerson(newPersonId) : null;
+                      const oldPersonEntry = oldPersonId ? enrich.getPerson(oldPersonId) : null;
                       return (
                         <div key={i} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                           {/* Field name label */}
@@ -1008,10 +1108,22 @@ function EventNode({ event, prevTs, isLast, theme, onOpen, enrich }) {
                           <div style={{ display: "grid", gridTemplateColumns: "1fr auto 1fr", alignItems: "flex-start", gap: 6 }}>
                             <div style={{ background: theme.bg.tertiary, border: `1px solid ${theme.border}`, borderRadius: 6, padding: "4px 8px" }}>
                               <div style={{ fontSize: 13, fontFamily: "monospace", color: theme.text.muted, opacity: fOld ? 0.7 : 0.35, fontStyle: fOld ? "normal" : "italic", wordBreak: "break-word", whiteSpace: "pre-wrap", direction: "rtl", unicodeBidi: "plaintext" }}>{fOld || "—"}</div>
+                              {oldPersonEntry?.name && (
+                                <div style={{ fontSize: 13, fontWeight: 700, color: theme.text.muted, marginTop: 3 }}>{oldPersonEntry.name}</div>
+                              )}
+                              {oldPersonEntry?.loading && (
+                                <div style={{ fontSize: 12, color: theme.text.muted, fontStyle: "italic", marginTop: 3 }}>resolving…</div>
+                              )}
                             </div>
                             <span style={{ fontSize: 15, color: theme.text.muted, paddingTop: 4 }}>→</span>
                             <div style={{ background: `${event.accent}12`, border: `1px solid ${event.accent}44`, borderRadius: 6, padding: "4px 8px" }}>
                               <div style={{ fontSize: 13, fontFamily: "monospace", color: event.accent, fontWeight: 700, wordBreak: "break-word", whiteSpace: "pre-wrap", direction: "rtl", unicodeBidi: "plaintext" }}>{fNew}</div>
+                              {newPersonEntry?.name && (
+                                <div style={{ fontSize: 14, fontWeight: 700, color: event.accent, marginTop: 3 }}>{newPersonEntry.name}</div>
+                              )}
+                              {newPersonEntry?.loading && (
+                                <div style={{ fontSize: 12, color: theme.text.muted, fontStyle: "italic", marginTop: 3 }}>resolving…</div>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1160,6 +1272,7 @@ function MinimapBar({ events, totalFrom, totalTo, theme }) {
 // ─── Main Component ───────────────────────────────────────────────────────────
 export function LifeCycleView({ data, onSelectItem, theme, token, settings }) {
   const [openEvent, setOpenEvent] = useState(null);
+  const [activeFilters, setActiveFilters] = useState(new Set());
   const enrich = useEnrichCache(token, settings || {});
 
   // Pass enrich into buildTimeline so classifyRow can read user cache for display
@@ -1167,17 +1280,31 @@ export function LifeCycleView({ data, onSelectItem, theme, token, settings }) {
   // buildTimeline — this is intentional: it causes event details to update
   // progressively as user names are resolved from the API.
   const events    = useMemo(() => buildTimeline(data || [], enrich), [data, enrich]);
-  const totalFrom = events.length > 0 ? events[0].ts : null;
-  const totalTo   = events.length > 0 ? events[events.length - 1].ts : null;
 
   const stageSummary = useMemo(() => {
     const counts = {};
     for (const ev of events) {
-      counts[ev.type] = counts[ev.type] || { label: ev.label, accent: ev.accent, count: 0 };
+      if (!counts[ev.type]) counts[ev.type] = { type: ev.type, label: ev.label, accent: ev.accent, count: 0 };
       counts[ev.type].count++;
     }
     return Object.values(counts);
   }, [events]);
+
+  const filteredEvents = useMemo(() =>
+    activeFilters.size === 0 ? events : events.filter(ev => activeFilters.has(ev.type)),
+    [events, activeFilters]
+  );
+
+  const totalFrom = filteredEvents.length > 0 ? filteredEvents[0].ts : null;
+  const totalTo   = filteredEvents.length > 0 ? filteredEvents[filteredEvents.length - 1].ts : null;
+
+  const toggleFilter = (type) => {
+    setActiveFilters(prev => {
+      const next = new Set(prev);
+      if (next.has(type)) next.delete(type); else next.add(type);
+      return next;
+    });
+  };
 
   if (!data || data.length === 0) {
     return (
@@ -1198,19 +1325,24 @@ export function LifeCycleView({ data, onSelectItem, theme, token, settings }) {
           </span>
           <div style={{ flex: 1, height: 1, background: theme.border }} />
           <span style={{ fontSize: 13, color: theme.text.muted, fontFamily: "monospace" }}>
-            {events.length} events · {fmtDuration(totalTo - totalFrom) || "—"}
+            {filteredEvents.length}{activeFilters.size > 0 ? `/${events.length}` : ""} events · {fmtDuration(totalTo - totalFrom) || "—"}
           </span>
         </div>
 
-        <MinimapBar events={events} totalFrom={totalFrom} totalTo={totalTo} theme={theme} />
+        <MinimapBar events={filteredEvents} totalFrom={totalFrom} totalTo={totalTo} theme={theme} />
 
         <div style={{ display: "flex", flexDirection: "column" }}>
-          {events.map((ev, i) => (
+          {filteredEvents.length === 0 && (
+            <div style={{ textAlign: "center", padding: "40px 20px", color: theme.text.muted, fontSize: 14 }}>
+              No events match the selected filters.
+            </div>
+          )}
+          {filteredEvents.map((ev, i) => (
             <EventNode
               key={i}
               event={ev}
-              prevTs={i > 0 ? events[i - 1].ts : null}
-              isLast={i === events.length - 1}
+              prevTs={i > 0 ? filteredEvents[i - 1].ts : null}
+              isLast={i === filteredEvents.length - 1}
               theme={theme}
               onOpen={setOpenEvent}
               enrich={enrich}
@@ -1241,16 +1373,46 @@ export function LifeCycleView({ data, onSelectItem, theme, token, settings }) {
         )}
 
         <div style={{ background: theme.bg.secondary, border: `1px solid ${theme.border}`, borderRadius: 12, padding: "14px 16px" }}>
-          <div style={{ fontSize: 12, color: theme.text.muted, textTransform: "uppercase", letterSpacing: 1.5, marginBottom: 12, fontWeight: 700 }}>Event Types</div>
-          {stageSummary.map(s => (
-            <div key={s.label} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <div style={{ width: 6, height: 6, borderRadius: "50%", background: s.accent, flexShrink: 0 }} />
-                <span style={{ fontSize: 13, color: theme.text.secondary }}>{s.label}</span>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+            <div style={{ fontSize: 12, color: theme.text.muted, textTransform: "uppercase", letterSpacing: 1.5, fontWeight: 700 }}>Filter by Type</div>
+            {activeFilters.size > 0 && (
+              <button
+                onClick={() => setActiveFilters(new Set())}
+                style={{ fontSize: 11, color: theme.text.muted, background: "transparent", border: `1px solid ${theme.border}`, borderRadius: 6, padding: "1px 7px", cursor: "pointer" }}
+              >clear</button>
+            )}
+          </div>
+          {stageSummary.map(s => {
+            const isActive = activeFilters.has(s.type);
+            return (
+              <div
+                key={s.type}
+                onClick={() => toggleFilter(s.type)}
+                style={{
+                  display: "flex", justifyContent: "space-between", alignItems: "center",
+                  marginBottom: 6, padding: "5px 8px", borderRadius: 8, cursor: "pointer",
+                  background: isActive ? `${s.accent}18` : "transparent",
+                  border: `1px solid ${isActive ? s.accent + "55" : "transparent"}`,
+                  transition: "all 0.12s",
+                  opacity: activeFilters.size > 0 && !isActive ? 0.45 : 1,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                  <div style={{
+                    width: 8, height: 8, borderRadius: "50%", flexShrink: 0,
+                    background: isActive ? s.accent : theme.text.muted,
+                    boxShadow: isActive ? `0 0 6px ${s.accent}88` : "none",
+                    transition: "all 0.12s",
+                  }} />
+                  <span style={{ fontSize: 13, color: isActive ? s.accent : theme.text.secondary, fontWeight: isActive ? 700 : 400 }}>{s.label}</span>
+                </div>
+                <span style={{ fontSize: 12, fontFamily: "monospace", color: isActive ? s.accent : theme.text.muted,
+                  background: isActive ? `${s.accent}22` : theme.bg.tertiary,
+                  padding: "1px 6px", borderRadius: 8,
+                }}>{s.count}</span>
               </div>
-              <span style={{ fontSize: 13, fontFamily: "monospace", color: s.accent }}>{s.count}</span>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         <div style={{ background: theme.bg.secondary, border: `1px solid ${theme.border}`, borderRadius: 12, padding: "14px 16px" }}>

@@ -66,8 +66,7 @@ function getOpIcon(op) {
   return "●";
 }
 
-function TimelineItem({ event, index, onSelect, theme, token, settings }) {
-  const [expanded, setExpanded] = useState(false);
+function TimelineItem({ event, index, onSelect, theme, token, settings, expanded, onToggle }) {
   const type = event.type;
   const eventConfig = getEventTypeConfig(theme);
   const cfg = eventConfig[type] || eventConfig.ticket;
@@ -97,7 +96,7 @@ function TimelineItem({ event, index, onSelect, theme, token, settings }) {
       }}>
         {/* Header */}
         <div
-          onClick={() => setExpanded(e => !e)}
+          onClick={() => onToggle(index)}
           style={{
             padding: "14px 18px", cursor: "pointer", display: "flex",
             alignItems: "center", gap: 10, justifyContent: "space-between",
@@ -181,7 +180,7 @@ function TimelineItem({ event, index, onSelect, theme, token, settings }) {
   );
 }
 
-function TypeGroup({ typeKey, events, onSelect, theme, token, settings, defaultOpen }) {
+function TypeGroup({ typeKey, events, onSelect, theme, token, settings, defaultOpen, expandedItems, onToggleItem }) {
   const [open, setOpen] = useState(defaultOpen ?? true);
   const eventConfig = getEventTypeConfig(theme);
   const cfg = eventConfig[typeKey] || eventConfig.ticket;
@@ -209,7 +208,10 @@ function TypeGroup({ typeKey, events, onSelect, theme, token, settings, defaultO
       {open && (
         <div style={{ paddingLeft: 0 }}>
           {events.map((event, i) => (
-            <TimelineItem key={i} event={event} index={i} onSelect={onSelect} theme={theme} token={token} settings={settings} />
+            <TimelineItem key={i} event={event} index={i} onSelect={onSelect} theme={theme} token={token} settings={settings}
+              expanded={!!expandedItems?.[event.globalIndex ?? i]}
+              onToggle={() => onToggleItem(event.globalIndex ?? i)}
+            />
           ))}
         </div>
       )}
@@ -220,6 +222,11 @@ function TypeGroup({ typeKey, events, onSelect, theme, token, settings, defaultO
 export function TimelineView({ data, onSelectItem, theme, token, settings }) {
   const [visibleTypes, setVisibleTypes] = useState(null);
   const [showSyncObjectFieldsChangelog, setShowSyncObjectFieldsChangelog] = useState(true);
+  const [expandedItems, setExpandedItems] = useState({});
+
+  const toggleItem = useCallback((globalIndex) => {
+    setExpandedItems(prev => ({ ...prev, [globalIndex]: !prev[globalIndex] }));
+  }, []);
 
   const grouped = useMemo(() => {
     const sorted = [...data].sort((a, b) => {
@@ -237,13 +244,23 @@ export function TimelineView({ data, onSelectItem, theme, token, settings }) {
 
       const type = classifyEvent(row);
       if (!groups[type]) groups[type] = [];
-      groups[type].push({ type, raw: row, index: i });
+      groups[type].push({ type, raw: row, index: i, globalIndex: i });
     });
     return groups;
   }, [data, showSyncObjectFieldsChangelog]);
 
   const order = ["ticket", "dispatch", "material", "note", "attachment"];
   const sortedTypes = order.filter(t => grouped[t]).concat(Object.keys(grouped).filter(t => !order.includes(t)));
+
+  const expandAll = useCallback(() => {
+    const next = {};
+    Object.values(grouped).flat().forEach(e => { next[e.globalIndex] = true; });
+    setExpandedItems(next);
+  }, [grouped]);
+
+  const collapseAll = useCallback(() => {
+    setExpandedItems({});
+  }, []);
 
   useMemo(() => {
     if (visibleTypes === null) {
@@ -283,6 +300,22 @@ export function TimelineView({ data, onSelectItem, theme, token, settings }) {
           />
           <span style={{ color: theme.text.muted }}>Show SyncObjectFieldsChangelog</span>
         </label>
+        <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+          <button
+            onClick={expandAll}
+            style={{ background: "transparent", border: `1px solid ${theme.border}`, borderRadius: 7, padding: "5px 14px", color: theme.text.muted, fontSize: 12, cursor: "pointer", fontFamily: "monospace" }}
+            title="Expand all timeline items"
+          >
+            ▼ Expand All
+          </button>
+          <button
+            onClick={collapseAll}
+            style={{ background: "transparent", border: `1px solid ${theme.border}`, borderRadius: 7, padding: "5px 14px", color: theme.text.muted, fontSize: 12, cursor: "pointer", fontFamily: "monospace" }}
+            title="Collapse all timeline items"
+          >
+            ▲ Collapse All
+          </button>
+        </div>
       </div>
 
       {/* Legend */}
@@ -323,6 +356,8 @@ export function TimelineView({ data, onSelectItem, theme, token, settings }) {
             token={token}
             settings={settings}
             defaultOpen={i === 0}
+            expandedItems={expandedItems}
+            onToggleItem={toggleItem}
           />
         );
       })}

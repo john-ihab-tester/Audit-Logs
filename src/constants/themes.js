@@ -9,6 +9,7 @@ export const themes = {
       tertiary: "#060810",
       hover: "#111520",
       alt: "#0f1825",
+      scroll: "#ffffff"
     },
     text: {
       primary: "#e0ecff",
@@ -38,6 +39,7 @@ export const themes = {
       tertiary: "#f0f4f8",
       hover: "#e8ecf1",
       alt: "#eff3f8",
+      scroll: "#0d1020"
     },
     text: {
       primary: "#1a1f3a",

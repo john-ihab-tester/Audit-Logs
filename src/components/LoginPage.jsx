@@ -70,8 +70,10 @@ export function LoginPage({ onLogin }) {
           authorization: ENV_AUTH[env],
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || `Login failed (HTTP ${res.status})`);
+      const text = await res.text();
+      let json = {};
+      try { json = JSON.parse(text); } catch { /* empty or non-JSON body */ }
+      if (!res.ok) throw new Error(json.error || `Login failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
       const token = json.access_token;
       if (!token) throw new Error("No access_token in response.");
       setAuthCookie(token);
